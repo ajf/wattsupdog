@@ -120,6 +120,38 @@ async fn remote_stop_is_observed_by_the_next_poll() {
 }
 
 #[tokio::test]
+async fn recovers_from_an_ack_exception_lockout() {
+    // Reproduces the 2026-08-27 field failure: the controller locked when
+    // utility power returned, ACK-excepting every read until it received
+    // the Evo2 unlock sequence.
+    let comm = Arc::new(CommStats::default());
+    let mut transport = SimTransport::new(SimulatedGenerac::live_outage());
+    transport.sim_mut().lock();
+    let bus = bus::spawn(transport, Arc::clone(&comm));
+    let intervals = PollIntervals {
+        fast: Duration::from_millis(20),
+        slow: Duration::from_millis(100),
+    };
+    let (tx, mut rx) = channel();
+    let poller = tokio::spawn(Poller::new(bus.clone(), intervals, tx).run());
+
+    // Despite the lockout, the daemon sends the unlock sequence and comes
+    // back up on its own — no restart, no intervention.
+    let published = wait_for(&mut rx, "recovery after unlock", snapshot_ready).await;
+    assert_eq!(published.snapshot.engine_state, Some(EngineState::Running));
+    assert_eq!(published.snapshot.rpm, Some(3600));
+    assert!(
+        comm.unlock_sequences
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 1,
+        "at least one unlock sequence must have been sent"
+    );
+    assert!(published.up(intervals));
+
+    poller.abort();
+}
+
+#[tokio::test]
 async fn exercise_schedule_round_trips_through_the_sim() {
     let comm = Arc::new(CommStats::default());
     let bus = bus::spawn(

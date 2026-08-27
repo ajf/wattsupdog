@@ -5,6 +5,7 @@
 pub mod bus;
 pub mod command;
 pub mod config;
+pub mod encap;
 pub mod http;
 pub mod metrics;
 pub mod poller;

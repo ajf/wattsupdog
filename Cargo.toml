@@ -20,6 +20,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serialport = { version = "4", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 nix = { version = "0.29", features = ["term", "fs"] }
+# Pure-Rust AES-128 for the Evo2 "unlock" encapsulation (docs §2.6). Not a
+# native dependency — RustCrypto, no C.
+aes = "0.8"
 
 [profile.release]
 lto = true

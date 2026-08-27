@@ -326,6 +326,12 @@ pub fn render(
         "Modbus transactions attempted",
         comm.transactions.load(Ordering::Relaxed) as f64,
     );
+    counter(
+        &mut out,
+        "generac_unlock_sequences_total",
+        "Evo2 unlock sequences sent to recover from an ACK-exception lockout",
+        comm.unlock_sequences.load(Ordering::Relaxed) as f64,
+    );
 
     for (group, at) in [
         ("fast", published.fast_ok_at),

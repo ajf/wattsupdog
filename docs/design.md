@@ -33,7 +33,8 @@ The serial line has exactly one master. Deploying wattsupdog **replaces** genmon
 - No web UI, no notifications/email/SMS, no outage-log bookkeeping, no fuel estimation — Prometheus records history; Grafana/Alertmanager/HA render and notify.
 - No support (yet) for other controllers (Nexus, Evo1, liquid-cooled, HPanel). The decode layer is structured so they *could* be added, but only the Evo2 air-cooled path is implemented and only it is tested.
 - No MQTT/HA discovery in v1 (**OPEN** below).
-- No implementation of the Evo2 AES "unlock" encapsulation in v1 — it is a recovery path genmon only uses after repeated ACK exceptions. We detect ACK exceptions (`0x05`) and surface a counter + log loudly; if the controller ever demands it, implement then (spec §2.6 has the full crypto).
+
+**Evo2 unlock encapsulation — implemented (2026-08-27).** Originally deferred, but the controller demanded it in the field: when utility power was restored after the deploy-day outage, the Evolution 2.0 began ACK-excepting (`0x05`) *every* read and stayed locked. This is exactly the state genmon's AES "unlock" sequence recovers from. `src/encap.rs` ports it (spec §2.6): AES-128 with genmon's key[0]/IV, the nibble-swap, three framed writes to `0xEA60`. The bus executor (`Unlocker`) counts ACK exceptions and, past `MAX_ACK_EXCEPTIONS` (2), prefixes transactions with the unlock sequence — rate-limited like genmon (re-send only when the exception count advances or 3 min elapse). Because genmon resets the CBC cipher per block, each 16-byte block is really `AES128(block XOR IV)`. `generac_unlock_sequences_total` counts recoveries; the simulator's `lock()` mode drives the full recovery loop in tests (`recovers_from_an_ack_exception_lockout`). Verified against the real controller on deploy day.
 
 ## 3. Platform facts (validated — see docs/evo2-protocol.md)
 

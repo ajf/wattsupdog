@@ -23,6 +23,15 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Settle time after a framing error before flushing garbage (genmon
 /// sleeps 1 s; we keep it shorter to not stall the poll loop).
 const ERROR_DRAIN: Duration = Duration::from_millis(250);
+/// ACK exceptions (0x05) tolerated before we start prefixing transactions
+/// with the Evo2 unlock sequence (genmon's `MaxExceptions`).
+const MAX_ACK_EXCEPTIONS: u64 = 2;
+/// Minimum spacing between unlock sends while ACK exceptions persist
+/// (genmon's `evo2_unlock_interval`, 3 minutes).
+const UNLOCK_INTERVAL: Duration = Duration::from_secs(180);
+/// How long to wait for the (non-standard) encapsulation response before
+/// moving on.
+const UNLOCK_RESPONSE_WAIT: Duration = Duration::from_millis(600);
 
 /// Byte transport under the framing layer. Implemented by the real serial
 /// port and by the in-memory simulator.
@@ -100,6 +109,8 @@ pub struct CommStats {
     pub frame_errors: AtomicU64,
     pub ack_exceptions: AtomicU64,
     pub other_exceptions: AtomicU64,
+    /// Evo2 unlock sequences sent to recover from an ACK-exception lockout.
+    pub unlock_sequences: AtomicU64,
 }
 
 impl CommStats {
@@ -180,15 +191,27 @@ pub fn spawn(transport: impl Transport + 'static, stats: Arc<CommStats>) -> BusH
 }
 
 fn executor(mut transport: impl Transport, stats: Arc<CommStats>, mut rx: mpsc::Receiver<Request>) {
+    let mut unlocker = Unlocker::default();
     while let Some(req) = rx.blocking_recv() {
         let result = match req.kind {
             RequestKind::Read(spec) => {
-                transact_read(&mut transport, &stats, spec).map(Reply::Payload)
+                unlocker.maybe_unlock(&mut transport, &stats, spec.reg, spec.words.0);
+                let r = transact_read(&mut transport, &stats, spec).map(Reply::Payload);
+                unlocker.observe(&r);
+                r
             }
-            RequestKind::WriteBatch(ops) => ops
-                .iter()
-                .try_for_each(|op| transact_write(&mut transport, &stats, op))
-                .map(|()| Reply::Done),
+            RequestKind::WriteBatch(ops) => {
+                if let Some(first) = ops.first() {
+                    let words = (first.data.len() / 2).clamp(1, u8::MAX as usize) as u8;
+                    unlocker.maybe_unlock(&mut transport, &stats, first.reg, words);
+                }
+                let r = ops
+                    .iter()
+                    .try_for_each(|op| transact_write(&mut transport, &stats, op))
+                    .map(|()| Reply::Done);
+                unlocker.observe(&r);
+                r
+            }
         };
         if let Err(err) = &result {
             stats.count(err);
@@ -199,6 +222,77 @@ fn executor(mut transport: impl Transport, stats: Arc<CommStats>, mut rx: mpsc::
         }
         let _ = req.resp.send(result);
     }
+}
+
+/// Drives the Evo2 unlock recovery (docs/evo2-protocol.md §2.6): once the
+/// controller has ACK-excepted more than `MAX_ACK_EXCEPTIONS` times, prefix
+/// transactions with the unlock sequence — rate-limited so we don't send it
+/// before every read once one has already landed.
+#[derive(Default)]
+struct Unlocker {
+    ack_seen: u64,
+    last_unlock_at_ack: u64,
+    last_unlock: Option<Instant>,
+}
+
+impl Unlocker {
+    fn observe<T>(&mut self, result: &Result<T, BusError>) {
+        if matches!(result, Err(BusError::Exception(0x05))) {
+            self.ack_seen += 1;
+        }
+    }
+
+    fn should_unlock(&self, now: Instant) -> bool {
+        // genmon: re-send only when the exception count advanced, we have
+        // never unlocked, or the interval elapsed.
+        self.ack_seen > MAX_ACK_EXCEPTIONS
+            && (self.ack_seen != self.last_unlock_at_ack
+                || self
+                    .last_unlock
+                    .is_none_or(|t| now.duration_since(t) > UNLOCK_INTERVAL))
+    }
+
+    fn maybe_unlock(
+        &mut self,
+        transport: &mut impl Transport,
+        stats: &CommStats,
+        reg: Reg,
+        words: u8,
+    ) {
+        let now = Instant::now();
+        if !self.should_unlock(now) {
+            return;
+        }
+        self.last_unlock = Some(now);
+        self.last_unlock_at_ack = self.ack_seen;
+        stats.unlock_sequences.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(reg = %reg, ack_exceptions = self.ack_seen, "controller locked; sending Evo2 unlock sequence");
+        for frame in crate::encap::unlock_frames(reg, words) {
+            stats.transactions.fetch_add(1, Ordering::Relaxed);
+            let _ = transport.flush_rx();
+            if transport.send(&frame).is_err() {
+                return;
+            }
+            drain(transport, Instant::now() + UNLOCK_RESPONSE_WAIT);
+        }
+    }
+}
+
+/// Read and discard bytes until the line goes idle or the deadline passes.
+/// The encapsulation responses are non-standard (`F1 23`, `F1 65`, …) and
+/// genmon simply ignores them, so we only need to clear them off the wire.
+fn drain(transport: &mut impl Transport, deadline: Instant) {
+    let mut chunk = [0u8; 64];
+    let mut got_any = false;
+    while Instant::now() < deadline {
+        match transport.recv(&mut chunk) {
+            Ok(0) if got_any => break,
+            Ok(0) => continue,
+            Ok(_) => got_any = true,
+            Err(_) => break,
+        }
+    }
+    let _ = transport.flush_rx();
 }
 
 fn transact_read(

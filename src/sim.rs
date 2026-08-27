@@ -26,6 +26,12 @@ pub struct SimulatedGenerac {
     regs: HashMap<Reg, Vec<u8>>,
     staged_value: u16,
     pub fault: Fault,
+    /// When true, every register read is answered with an ACK exception
+    /// (0x05) until the three-message unlock sequence arrives at 0xEA60 —
+    /// the lockout the real controller entered when utility power returned.
+    locked: bool,
+    unlock_step: u8,
+    pub unlock_count: u64,
     /// Requests seen, for assertions.
     pub reads: u64,
     pub writes: u64,
@@ -39,6 +45,9 @@ impl SimulatedGenerac {
             regs: HashMap::new(),
             staged_value: 0,
             fault: Fault::None,
+            locked: false,
+            unlock_step: 0,
+            unlock_count: 0,
             reads: 0,
             writes: 0,
         };
@@ -92,6 +101,17 @@ impl SimulatedGenerac {
         self.regs.insert(register, payload.to_vec());
     }
 
+    /// Put the controller into the ACK-exception lockout that the real unit
+    /// entered when utility power returned.
+    pub fn lock(&mut self) {
+        self.locked = true;
+        self.unlock_step = 0;
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
     pub fn state_u32(&self) -> u32 {
         match self.regs.get(&reg::STATE).map(Vec::as_slice) {
             Some([a, b, c, d]) => u32::from_be_bytes([*a, *b, *c, *d]),
@@ -110,6 +130,11 @@ impl SimulatedGenerac {
             return Vec::new();
         };
         let response = match parsed {
+            // While locked, every read is ACK-excepted until unlocked.
+            MasterFrame::Read { .. } if self.locked => {
+                self.reads += 1;
+                framed(vec![SLAVE_ADDRESS, FN_READ | 0x80, 0x05])
+            }
             MasterFrame::Read { register, words } => {
                 self.reads += 1;
                 match self.read_payload(register, words) {
@@ -124,6 +149,7 @@ impl SimulatedGenerac {
             }
             MasterFrame::Write { register, data } => {
                 self.writes += 1;
+                self.track_unlock(register, &data);
                 self.apply_write(register, &data);
                 let words = (data.len() / 2) as u16;
                 framed(vec![
@@ -147,6 +173,27 @@ impl SimulatedGenerac {
                 r
             }
             Fault::AckException => framed(vec![SLAVE_ADDRESS, FN_READ | 0x80, 0x05]),
+        }
+    }
+
+    /// Recognize the three-message unlock handshake written to 0xEA60
+    /// (F1 01 → F1 51 → F1 A7) and clear the lockout on completion. We
+    /// match on the command prefix bytes, not the crypto payload — the sim
+    /// exercises the daemon's send sequencing and recovery state machine,
+    /// while crypto correctness is proven only against the real controller.
+    fn track_unlock(&mut self, register: Reg, data: &[u8]) {
+        if register != crate::encap::ENCAP_REG || data.first() != Some(&0xF1) {
+            return;
+        }
+        match (data.get(1), self.unlock_step) {
+            (Some(0x01), _) => self.unlock_step = 1,
+            (Some(0x51), 1) => self.unlock_step = 2,
+            (Some(0xA7), 2) => {
+                self.locked = false;
+                self.unlock_step = 0;
+                self.unlock_count += 1;
+            }
+            _ => self.unlock_step = 0,
         }
     }
 
@@ -385,6 +432,44 @@ mod tests {
             sim.handle_request(&request).is_empty(),
             "slave stays silent"
         );
+    }
+
+    #[test]
+    fn lockout_ack_excepts_reads_until_unlock_handshake() {
+        let mut sim = SimulatedGenerac::live_outage();
+        sim.lock();
+        // Reads are refused while locked.
+        let resp = sim.handle_request(&build_read_request(reg::STATE, Words(2)));
+        match parse_response(&resp).expect("valid") {
+            crate::proto::ParseOutcome::Complete {
+                frame: crate::proto::Frame::Exception { code, .. },
+                ..
+            } => assert_eq!(code, crate::proto::ExceptionCode::Acknowledge),
+            other => panic!("expected ACK exception while locked, got {other:?}"),
+        }
+        assert!(sim.is_locked());
+
+        // Drive the real unlock frames through the sim; the F1 A7 message
+        // clears the lockout.
+        for frame in crate::encap::unlock_frames(reg::STATE, 2) {
+            sim.handle_request(&frame);
+        }
+        assert!(
+            !sim.is_locked(),
+            "unlock handshake should clear the lockout"
+        );
+        assert_eq!(sim.unlock_count, 1);
+        assert_eq!(read(&mut sim, reg::STATE, 2), vec![0x00, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn partial_unlock_does_not_clear_lockout() {
+        let mut sim = SimulatedGenerac::live_outage();
+        sim.lock();
+        let [m1, m2, _m3] = crate::encap::unlock_frames(reg::STATE, 2);
+        sim.handle_request(&m1);
+        sim.handle_request(&m2);
+        assert!(sim.is_locked(), "two of three messages must not unlock");
     }
 
     #[test]
